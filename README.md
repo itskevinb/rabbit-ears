@@ -69,8 +69,6 @@ The board joins your Wi-Fi as `tubetv.local` and listens on TCP port 5000.
 
 With `OTA_PASSWORD` set in `wifi_secrets.h`, later updates go over Wi-Fi: `sh tools/ota.sh` builds and pushes from the station box, pausing Channel 4 for about a minute. Put the board's FQBN in `deploy/fqbn` (one line) if it isn't a classic ESP32.
 
-The board looks after its own connection: it pings the gateway every 10 s, rejoins Wi-Fi after 2 minutes without an answer and restarts after 5 (or if its network task stops for 2 minutes). `#status` reports `wd gateway` or `wd stuck` after such a restart.
-
 ### The ESP32-S3
 
 The S3 has no APLL, so there's no 27 MHz bit clock, and no whole-number division of its 160 MHz PLL puts two pulse trains' harmonics 4.5 MHz apart. The firmware works around that when it's built for an S3:
