@@ -67,6 +67,8 @@
 #include <ESPmDNS.h>
 #include <WiFi.h>
 #include "driver/i2s_std.h"
+#include "esp_attr.h"
+#include "ping/ping_sock.h"
 #include "miniz.h"  // ESP32 ROM inflate
 #include "wifi_secrets.h"  // WIFI_SSID, WIFI_PSK; not committed
 
@@ -523,6 +525,7 @@ void setup() {
   WiFi.setSleep(false);  // power save adds tens of ms of latency and kills throughput
   WiFi.begin(WIFI_SSID, WIFI_PSK);
   if (xTaskCreatePinnedToCore(network_task, "net", 8192, NULL, 5, NULL, 0) != pdPASS) Serial.println("#net task failed");
+  xTaskCreatePinnedToCore(watchdog_task, "wd", 4096, NULL, 1, NULL, 0);
   Serial.println("#ready");
 }
 
@@ -572,10 +575,21 @@ const char *reset_name() {
   }
 }
 
+// Why the watchdog (below) last restarted the board, kept across the restart.
+// "none" after a power-on or any other reset.
+RTC_NOINIT_ATTR uint32_t wd_magic, wd_cause;
+const uint32_t WD_MAGIC = 0x7754d09u;
+enum { WD_NONE, WD_GATEWAY, WD_STUCK };
+
+const char *wd_name() {
+  if (wd_magic != WD_MAGIC || esp_reset_reason() != ESP_RST_SW) return "none";
+  return wd_cause == WD_GATEWAY ? "gateway" : wd_cause == WD_STUCK ? "stuck" : "none";
+}
+
 template <typename Link> void send_status(Link &out) {
   char msg[160];
-  snprintf(msg, sizeof(msg), "#status up %lu reset %s heap %u minheap %u rssi %d load %u/%u/%u joins %u size %dx%d white %d\n",
-           (unsigned long)(millis() / 1000), reset_name(), ESP.getFreeHeap(), ESP.getMinFreeHeap(), WiFi.RSSI(),
+  snprintf(msg, sizeof(msg), "#status up %lu reset %s wd %s heap %u minheap %u rssi %d load %u/%u/%u joins %u size %dx%d white %d\n",
+           (unsigned long)(millis() / 1000), reset_name(), wd_name(), ESP.getFreeHeap(), ESP.getMinFreeHeap(), WiFi.RSSI(),
            pic_pct, sound_pct, inflate_pct, wifi_joins, VID_W, VID_H, white);
   out.print(msg);
 }
@@ -675,10 +689,13 @@ template <typename Link> void receive(Link &in, int &matched) {
 // two generators are.
 // Wi-Fi side, on core 0 next to the network stack: core 1 is mostly busy
 // building the picture, and receiving from there capped the stream at ~20 fps.
+volatile uint32_t net_beat;  // network_task's loop count, for the watchdog
+
 void network_task(void *) {
   bool serving = false, joined = false;
   int matched = 0;
   for (;;) {
+    net_beat++;
     bool up = WiFi.status() == WL_CONNECTED;
     if (up && !joined) wifi_joins++;
     joined = up;
@@ -733,6 +750,61 @@ void network_task(void *) {
     }
     if (client && client.connected()) receive(client, matched);
     vTaskDelay(1);
+  }
+}
+
+// Watchdog. Twice the board fell off the network and stayed off until someone
+// unplugged it: once after the access point rebooted, once still associated
+// (strong signal) while nothing on the LAN could reach it, not even ARP. So it
+// asks the network itself: it pings the gateway every 10 s. No answer for
+// 2 minutes = rejoin Wi-Fi; for 5 minutes (or Wi-Fi never joining) = restart.
+// A network task that stops going round for 2 minutes = restart too. Quiet
+// while an update runs. #status says "wd gateway" / "wd stuck" after one.
+volatile uint32_t ping_ok_ms;
+const uint32_t REJOIN_MS = 120000, RESTART_MS = 300000, STUCK_MS = 120000;
+
+void wd_restart(uint32_t cause, const char *why) {
+  Serial.printf("#watchdog %s, restarting\n", why);
+  wd_magic = WD_MAGIC, wd_cause = cause;
+  delay(100);
+  ESP.restart();
+}
+
+void watchdog_task(void *) {
+  esp_ping_handle_t ping = NULL;
+  bool rejoined = false;
+  uint32_t beat = net_beat, beat_ms = millis();
+  ping_ok_ms = millis();  // the first five minutes are for joining
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(5000));
+    uint32_t now = millis();
+    if (ota_busy) {
+      ping_ok_ms = beat_ms = now;
+      continue;
+    }
+    if (net_beat != beat) beat = net_beat, beat_ms = now;
+    else if (now - beat_ms > STUCK_MS) wd_restart(WD_STUCK, "network task stuck");
+    if (!ping && WiFi.status() == WL_CONNECTED && WiFi.gatewayIP() != IPAddress(0, 0, 0, 0)) {
+      esp_ping_config_t cfg = ESP_PING_DEFAULT_CONFIG();
+      cfg.target_addr.type = IPADDR_TYPE_V4;
+      cfg.target_addr.u_addr.ip4.addr = (uint32_t)WiFi.gatewayIP();
+      cfg.count = ESP_PING_COUNT_INFINITE;
+      cfg.interval_ms = 10000;
+      cfg.timeout_ms = 2000;
+      cfg.task_stack_size = 3072;
+      esp_ping_callbacks_t cbs = {};
+      cbs.on_ping_success = [](esp_ping_handle_t, void *) { ping_ok_ms = millis(); };
+      if (esp_ping_new_session(&cfg, &cbs, &ping) == ESP_OK) esp_ping_start(ping);
+      else ping = NULL;
+    }
+    uint32_t quiet = now - ping_ok_ms;
+    if (quiet < REJOIN_MS) rejoined = false;
+    else if (quiet > RESTART_MS) wd_restart(WD_GATEWAY, "no gateway for 5 min");
+    else if (!rejoined) {
+      Serial.println("#watchdog no gateway for 2 min, rejoining Wi-Fi");
+      WiFi.reconnect();
+      rejoined = true;
+    }
   }
 }
 
