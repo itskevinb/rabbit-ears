@@ -205,11 +205,10 @@ def test_pattern():
     d.ellipse([68, 36, 188, 156], fill=230, outline=0, width=4)
     d.line([128, 36, 128, 156], fill=0, width=2)
     d.line([68, 96, 188, 96], fill=0, width=2)
-    name, size = ON_AIR["name"].upper(), 16
-    while font(size).getlength(name) > 104 and size > 9:  # inside the circle (its chord there is ~112)
-        size -= 1
-    d.text((128, 76), name, font=font(size), fill=0, anchor="mm")
-    d.text((128, 118), "TEST PATTERN", font=font(12), fill=0, anchor="mm")
+    for y, text, size in ((76, ON_AIR["name"].upper(), 16), (118, "TEST PATTERN", 12)):
+        while font(size).getlength(text) > 90 and size > 8:  # clear of the outline: the inside is ~104 across there
+            size -= 1
+        d.text((128, y), text, font=font(size), fill=0, anchor="mm")
     img = fit(img)
     d = ImageDraw.Draw(img)
     sx, sy = W / BW, H / BH
