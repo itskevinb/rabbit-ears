@@ -205,7 +205,10 @@ def test_pattern():
     d.ellipse([68, 36, 188, 156], fill=230, outline=0, width=4)
     d.line([128, 36, 128, 156], fill=0, width=2)
     d.line([68, 96, 188, 96], fill=0, width=2)
-    d.text((128, 76), ON_AIR["name"].upper(), font=font(16), fill=0, anchor="mm")
+    name, size = ON_AIR["name"].upper(), 16
+    while font(size).getlength(name) > 104 and size > 9:  # inside the circle (its chord there is ~112)
+        size -= 1
+    d.text((128, 76), name, font=font(size), fill=0, anchor="mm")
     d.text((128, 118), "TEST PATTERN", font=font(12), fill=0, anchor="mm")
     img = fit(img)
     d = ImageDraw.Draw(img)
@@ -872,10 +875,15 @@ class Station:
     def hold(self, gray, seconds=None, until=None):
         """Send a still frame (with silence) for a while, or until `until()` says stop."""
         fps = self.settings["fps"]
-        # vertical linearity (shows get it in Source, before their dither)
-        # cards are held to mid-grey against buzz, unless the board's white floor is raised
-        gray, n = remap(gray.translate(DIM) if self.settings["white"] <= 12.5 else gray, self.rows), 0
+        card, key, n = gray, None, 0
         while (seconds is None or n < seconds * fps) and not (until and until()):
+            # redone whenever the settings move, so the test pattern follows the linearity and
+            # white sliders live: vertical linearity (shows get it in Source, before their dither),
+            # and cards held to mid-grey against buzz unless the board's white floor is raised
+            dim = self.settings["white"] <= 12.5
+            if key != (self.rows, dim):
+                key = (self.rows, dim)
+                gray = remap(card.translate(DIM) if dim else card, self.rows)
             self.send(gray, bytes([SILENCE]) * audio_share(n, fps))
             n += 1
 
